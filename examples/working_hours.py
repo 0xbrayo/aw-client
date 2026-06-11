@@ -4,6 +4,8 @@ Script that computes how many hours was spent in a regex-specified "work" catego
 Also saves the matching work-events to a JSON file (for auditing purposes).
 """
 
+import argparse
+import calendar
 import json
 import logging
 import os
@@ -87,32 +89,73 @@ def query(regex: str, timeperiods, hostname: str):
     return res
 
 
+class _Tee:
+    """Duplicates writes to multiple streams (like the tee command)."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, data):
+        for s in self.streams:
+            s.write(data)
+
+    def flush(self):
+        for s in self.streams:
+            s.flush()
+
+
 def main():
-    if len(sys.argv) < 2:
-        print("Usage: python3 working_hours.py <regex> [hostname]")
-        exit(1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("regex", help="regex matching 'Work' category events")
+    parser.add_argument("hostname", nargs="?", default=socket.gethostname())
+    parser.add_argument(
+        "--month",
+        help="month to compute, as YYYY-MM (default: last month)",
+    )
+    parser.add_argument(
+        "--label",
+        help="machine label for the output filename (default: 'mac' on macOS, else hostname)",
+    )
+    args = parser.parse_args()
 
-    regex = sys.argv[1]
-    print(f"Using regex: {regex}")
+    regex = args.regex
+    hostname = args.hostname
 
-    if len(sys.argv) > 2:
-        hostname = sys.argv[2]
-        print(f"Using hostname: {hostname}")
+    if args.month:
+        year, month = map(int, args.month.split("-"))
     else:
-        hostname = socket.gethostname()
+        # default to last month, since that's usually what we want shortly after month end
+        last_month = datetime.now().replace(day=1) - td1d
+        year, month = last_month.year, last_month.month
 
-    now = datetime.now().astimezone()
-    today = (datetime.combine(now.date(), time()) + day_offset).astimezone()
+    today = datetime(year, month, 1).astimezone()
+    last_day = calendar.monthrange(year, month)[1]
+    end = datetime(year, month, last_day).astimezone()
 
-    timeperiods = [(today - i * td1d, today - (i - 1) * td1d) for i in range(5)]
-    timeperiods.reverse()
+    #timeperiods is every day from start to end inclusive
+    timeperiods = [(today + i * td1d, today + (i + 1) * td1d) for i in range((end - today).days + 1)]
 
-    res = query(regex, timeperiods, hostname)
+    label = args.label or ("mac" if sys.platform == "darwin" else hostname.split(".")[0].lower())
+    mon = today.strftime("%b").lower()
+    fn_base = f"working_hours_events_{mon}-1_{mon}-{last_day}_{year}-{label}"
 
-    for break_time in [0, 5 * 60, 15 * 60]:
-        _print(timeperiods, res, break_time, {"regex": regex})
+    # tee all report output to the matching .txt file
+    with open(fn_base + ".txt", "w") as f_txt:
+        sys.stdout = _Tee(sys.__stdout__, f_txt)
+        try:
+            print(f"Using regex: {regex}")
+            print(f"Using hostname: {hostname}")
 
-    fn = "working_hours_events.json"
+            res = query(regex, timeperiods, hostname)
+
+            for break_time in [0, 10* 60]:
+                _print(timeperiods, res, break_time, {"regex": regex})
+        finally:
+            sys.stdout = sys.__stdout__
+
+    print(f"Saved report to {fn_base}.txt")
+
+    fn = fn_base + ".json"
     with open(fn, "w") as f:
         print(f"Saving to {fn}...")
         json.dump(res, f, indent=2)
@@ -144,9 +187,11 @@ def _print(timeperiods, res, break_time, params: dict):
         )
     )
 
-    print(
-        f"Total: {sum((generous_approx(res[i]['events'], break_time) for i in range(len(timeperiods))), timedelta())}"
+    total = sum(
+        (generous_approx(res[i]["events"], break_time) for i in range(len(timeperiods))),
+        timedelta(),
     )
+    print(f"Total: {total} ({total.total_seconds() / 3600:.1f}h)")
     print("")
 
 
